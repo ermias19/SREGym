@@ -1,0 +1,30 @@
+{
+ "commit_id": "c21771a9cfbf607a1d35934eb2d87170c3b32804",
+ "body": "Thanks, this looks good to me overall. I checked the risky parts of the upgrade with the new versions (fastmcp 2.12.4, mcp 1.27.2) and they still work: the `sregym_ssid` header still reaches `ctx.request_context.request.headers` over SSE and two sessions stay separate, `create_sse_app` has the same arguments, a tool that raises still gives `ToolError` like in 2.9.2, and the conductor `submit` reply still parses with `ast.literal_eval`. The lockfile only moves fastmcp, mcp, pydantic, typing-* and fastmcp's new dependencies.\n\nTwo things I think are worth doing before merge:\n\n**1. Every tool reply is now sent twice.** Since fastmcp 2.10, a tool with `-> str` gets an output schema, and the reply carries the text in `content` and again in `structuredContent`. With a 36K-character kubectl output I measured 38K extra characters in `structuredContent`. All 12 tools in `mcp_server/` (kubectl, Jaeger, Loki, Prometheus) return `str`. Stratus reads only `content`, but every reply is about 2x bigger, and an agent whose MCP client passes `structuredContent` to the model pays the tokens twice. Adding `output_schema=None` to these decorators removes the duplicate and keeps `content` the same, for example:\n```python\n@kubectl_mcp.tool(output_schema=None)\nasync def exec_kubectl_cmd_safely(cmd: str, ctx: Context) -> str:\n```\n\n**2. Timeout for the Jaeger calls** (see the inline comment). This is the `get_traces` hang from your kind run.\n\nI have a patch for all of this (output_schema, Jaeger timeout and empty-safe text, version upper bounds with the uv.lock update) if it helps.",
+ "comments": [
+  {
+   "path": "clients/stratus/tools/jaeger_tools.py",
+   "line": 154,
+   "side": "RIGHT",
+   "body": "`result.content[0].text` raises `IndexError` if the tool returns empty content. Maybe join all text parts like `kubectl_tools` does:\n```python\n\"\\n\".join(part.text for part in result.content if getattr(part, \"text\", None) is not None)\n```\nSame for `get_operations` and `get_dependency_graph`."
+  },
+  {
+   "path": "clients/stratus/tools/jaeger_tools.py",
+   "line": 201,
+   "side": "RIGHT",
+   "body": "These four tools repeat the same connect / call / close code. A small helper would remove the copies and give one place for a timeout. `ClientSession.call_tool` accepts `read_timeout_seconds`:\n```python\nresult = await session.call_tool(name, arguments=arguments, read_timeout_seconds=timedelta(seconds=120))\n```\nand catching `McpError` lets the agent get an error message and continue, instead of waiting 5 minutes like the `get_traces` call in your kind run."
+  },
+  {
+   "path": "pyproject.toml",
+   "line": 49,
+   "side": "RIGHT",
+   "body": "The newest fastmcp is 4.2.10, so an open `>=` bound can pull a breaking major version on a lock upgrade. Maybe `fastmcp>=2.12.4,<3` (and `mcp[cli]>=1.27.2,<2`)? Also, is 2.12.4 (Sep 2025) chosen on purpose? The last 2.x is 2.14.7 (Apr 2026), closer in time to mcp 1.27.2."
+  },
+  {
+   "path": "tests/stratus/test_mcp_tool_results.py",
+   "line": 26,
+   "side": "RIGHT",
+   "body": "Because `extract_session_id` is patched here, nothing tests the `sregym_ssid` header over a real SSE connection, which is the part most likely to break on an MCP upgrade. A small test that serves `create_sse_app` with uvicorn and calls it with `Client(SSETransport(url, headers={\"sregym_ssid\": ...}))` would cover it. I tried this locally and it works with the new versions."
+  }
+ ]
+}
